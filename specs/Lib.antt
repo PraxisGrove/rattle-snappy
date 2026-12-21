@@ -1,0 +1,3 @@
+module Lib {
+    // Public API specification for rattle-snappy (Google Snappy raw block & framing codec).
+}

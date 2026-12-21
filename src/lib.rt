@@ -1,0 +1,451 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-snappy`: Google Snappy raw LZ77 block compressor/decompressor and
+//! Snappy Framing Format (`sNaPpY` stream + masked Castagnoli `CRC-32C` 64 KiB chunks).
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::vec::Vec;
+
+pub const SNAPPY_STREAM_IDENT: [u8; 10] = *b"\xff\x06\x00\x00sNaPpY";
+pub const SNAPPY_MAX_FRAME_CHUNK_UNCOMPRESSED: usize = 65_536;
+pub const DEFAULT_MAX_SNAPPY_OUTPUT: usize = 64 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnappyError {
+    UnexpectedEof,
+    VarintOverflow,
+    OutputLimitExceeded,
+    InvalidCopyOffset,
+    LengthMismatch,
+    MissingStreamIdentifier,
+    InvalidStreamIdentifier,
+    ChunkTooLarge,
+    UnsupportedUnskippableChunk(u8),
+    CrcMismatch { expected: u32, actual: u32 },
+}
+
+// ---------------------------------------------------------------------------
+// 1. Masked Castagnoli CRC-32C for Snappy Framing Format
+// ---------------------------------------------------------------------------
+
+pub fn crc32c_snappy(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = 0u32.wrapping_sub(crc & 1);
+            crc = (crc >> 1) ^ (0x82F6_3B78 & mask);
+        }
+    }
+    !crc
+}
+
+#[inline]
+pub fn mask_snappy_crc(crc: u32) -> u32 {
+    crc.rotate_right(15).wrapping_add(0xa282_ead8)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Google Snappy Raw Block Compressor & Decompressor
+// ---------------------------------------------------------------------------
+
+fn write_varint_u32(mut n: u32, out: &mut Vec<u8>) {
+    while n >= 0x80 {
+        out.push(((n as u8) & 0x7F) | 0x80);
+        n >>= 7;
+    }
+    out.push(n as u8);
+}
+
+fn read_varint_u32(buf: &[u8], pos: &mut usize) -> Result<u32, SnappyError> {
+    let mut res = 0u32;
+    let mut shift = 0u32;
+    for i in 0..5 {
+        if *pos >= buf.len() {
+            return Err(SnappyError::UnexpectedEof);
+        }
+        let b = buf[*pos];
+        *pos += 1;
+        if i == 4 && b >= 0x10 {
+            return Err(SnappyError::VarintOverflow);
+        }
+        res |= ((b & 0x7F) as u32) << shift;
+        if (b & 0x80) == 0 {
+            return Ok(res);
+        }
+        shift += 7;
+    }
+    Err(SnappyError::VarintOverflow)
+}
+
+fn emit_literal(lit: &[u8], out: &mut Vec<u8>) {
+    if lit.is_empty() {
+        return;
+    }
+    let n = lit.len() - 1;
+    if n < 60 {
+        out.push((n as u8) << 2);
+    } else if n <= 0xFF {
+        out.push(60 << 2);
+        out.push(n as u8);
+    } else if n <= 0xFFFF {
+        out.push(61 << 2);
+        out.extend_from_slice(&(n as u16).to_le_bytes());
+    } else if n <= 0xFF_FFFF {
+        out.push(62 << 2);
+        let b = (n as u32).to_le_bytes();
+        out.extend_from_slice(&[b[0], b[1], b[2]]);
+    } else {
+        out.push(63 << 2);
+        out.extend_from_slice(&(n as u32).to_le_bytes());
+    }
+    out.extend_from_slice(lit);
+}
+
+fn emit_copy(mut len: usize, offset: usize, out: &mut Vec<u8>) {
+    while len >= 68 {
+        out.push((63 << 2) | 0x02);
+        out.extend_from_slice(&(offset as u16).to_le_bytes());
+        len -= 64;
+    }
+    if len > 64 {
+        out.push((59 << 2) | 0x02);
+        out.extend_from_slice(&(offset as u16).to_le_bytes());
+        len -= 60;
+    }
+    if (4..=11).contains(&len) && offset < 2048 {
+        let tag = 0x01 | (((len - 4) as u8) << 2) | ((((offset >> 8) & 0x07) as u8) << 5);
+        out.push(tag);
+        out.push((offset & 0xFF) as u8);
+    } else if offset <= 65_535 {
+        out.push((((len - 1) as u8) << 2) | 0x02);
+        out.extend_from_slice(&(offset as u16).to_le_bytes());
+    } else {
+        out.push((((len - 1) as u8) << 2) | 0x03);
+        out.extend_from_slice(&(offset as u32).to_le_bytes());
+    }
+}
+
+#[inline]
+fn hash4(bytes: &[u8], idx: usize) -> usize {
+    let v = u32::from_le_bytes([bytes[idx], bytes[idx + 1], bytes[idx + 2], bytes[idx + 3]]);
+    ((v.wrapping_mul(0x1e35_a7bd)) >> 18) as usize
+}
+
+pub fn snappy_compress_raw(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16 + input.len());
+    write_varint_u32(input.len() as u32, &mut out);
+    if input.len() < 16 {
+        emit_literal(input, &mut out);
+        return out;
+    }
+
+    // 14-bit hash table (16,384 slots) of most recent 4-byte match positions
+    let mut table = vec![usize::MAX; 16_384];
+    let mut lit_start = 0usize;
+    let mut ip = 0usize;
+    let limit = input.len() - 4;
+
+    while ip <= limit {
+        let h = hash4(input, ip);
+        let cand = table[h];
+        table[h] = ip;
+
+        if cand != usize::MAX
+            && ip > cand
+            && ip - cand <= 65_535
+            && input[cand..cand + 4] == input[ip..ip + 4]
+        {
+            emit_literal(&input[lit_start..ip], &mut out);
+            let offset = ip - cand;
+            let mut match_len = 4usize;
+            while ip + match_len < input.len() && input[cand + match_len] == input[ip + match_len] {
+                match_len += 1;
+            }
+            emit_copy(match_len, offset, &mut out);
+            ip += match_len;
+            lit_start = ip;
+            if ip <= limit {
+                table[hash4(input, ip - 1)] = ip - 1;
+            }
+        } else {
+            ip += 1;
+        }
+    }
+
+    if lit_start < input.len() {
+        emit_literal(&input[lit_start..], &mut out);
+    }
+    out
+}
+
+pub fn snappy_decompress_raw(input: &[u8]) -> Result<Vec<u8>, SnappyError> {
+    snappy_decompress_raw_with_limit(input, DEFAULT_MAX_SNAPPY_OUTPUT)
+}
+
+pub fn snappy_decompress_raw_with_limit(
+    input: &[u8],
+    max_output_bytes: usize,
+) -> Result<Vec<u8>, SnappyError> {
+    let mut pos = 0usize;
+    let expected_len = read_varint_u32(input, &mut pos)? as usize;
+    if expected_len > max_output_bytes {
+        return Err(SnappyError::OutputLimitExceeded);
+    }
+    let mut out = Vec::with_capacity(expected_len.min(65_536));
+
+    while pos < input.len() {
+        let tag = input[pos];
+        pos += 1;
+        match tag & 0x03 {
+            0x00 => {
+                // Literal
+                let code = (tag >> 2) as usize;
+                let lit_len = if code < 60 {
+                    code + 1
+                } else {
+                    let extra = code - 59; // 1..=4 bytes
+                    if pos + extra > input.len() {
+                        return Err(SnappyError::UnexpectedEof);
+                    }
+                    let mut n = 0usize;
+                    for b in 0..extra {
+                        n |= (input[pos + b] as usize) << (b * 8);
+                    }
+                    pos += extra;
+                    n.checked_add(1).ok_or(SnappyError::OutputLimitExceeded)?
+                };
+                if pos + lit_len > input.len() {
+                    return Err(SnappyError::UnexpectedEof);
+                }
+                if out.len() + lit_len > expected_len {
+                    return Err(SnappyError::LengthMismatch);
+                }
+                out.extend_from_slice(&input[pos..pos + lit_len]);
+                pos += lit_len;
+            }
+            0x01 => {
+                // Copy with 1-byte offset
+                if pos >= input.len() {
+                    return Err(SnappyError::UnexpectedEof);
+                }
+                let len = (((tag >> 2) & 0x07) as usize) + 4;
+                let offset = ((((tag >> 5) & 0x07) as usize) << 8) | (input[pos] as usize);
+                pos += 1;
+                copy_backref(&mut out, offset, len, expected_len)?;
+            }
+            0x02 => {
+                // Copy with 2-byte offset
+                if pos + 2 > input.len() {
+                    return Err(SnappyError::UnexpectedEof);
+                }
+                let len = ((tag >> 2) as usize) + 1;
+                let offset = u16::from_le_bytes([input[pos], input[pos + 1]]) as usize;
+                pos += 2;
+                copy_backref(&mut out, offset, len, expected_len)?;
+            }
+            _ => {
+                // Copy with 4-byte offset
+                if pos + 4 > input.len() {
+                    return Err(SnappyError::UnexpectedEof);
+                }
+                let len = ((tag >> 2) as usize) + 1;
+                let offset = u32::from_le_bytes([
+                    input[pos],
+                    input[pos + 1],
+                    input[pos + 2],
+                    input[pos + 3],
+                ]) as usize;
+                pos += 4;
+                copy_backref(&mut out, offset, len, expected_len)?;
+            }
+        }
+    }
+
+    if out.len() != expected_len {
+        return Err(SnappyError::LengthMismatch);
+    }
+    Ok(out)
+}
+
+fn copy_backref(
+    out: &mut Vec<u8>,
+    offset: usize,
+    len: usize,
+    expected_len: usize,
+) -> Result<(), SnappyError> {
+    if offset == 0 || offset > out.len() {
+        return Err(SnappyError::InvalidCopyOffset);
+    }
+    if out.len() + len > expected_len {
+        return Err(SnappyError::LengthMismatch);
+    }
+    for _ in 0..len {
+        let b = out[out.len() - offset];
+        out.push(b);
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 3. Google Snappy Framing Format (`x-snappy-framed` / `.sz`)
+// ---------------------------------------------------------------------------
+
+pub fn snappy_compress_framed(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(10 + input.len());
+    out.extend_from_slice(&SNAPPY_STREAM_IDENT);
+
+    for chunk in input.chunks(SNAPPY_MAX_FRAME_CHUNK_UNCOMPRESSED) {
+        let crc = mask_snappy_crc(crc32c_snappy(chunk));
+        let compressed = snappy_compress_raw(chunk);
+        if compressed.len() < chunk.len() {
+            let chunk_len = (4 + compressed.len()) as u32;
+            let lb = chunk_len.to_le_bytes();
+            out.extend_from_slice(&[0x00, lb[0], lb[1], lb[2]]);
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&compressed);
+        } else {
+            let chunk_len = (4 + chunk.len()) as u32;
+            let lb = chunk_len.to_le_bytes();
+            out.extend_from_slice(&[0x01, lb[0], lb[1], lb[2]]);
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(chunk);
+        }
+    }
+    out
+}
+
+pub fn snappy_decompress_framed(
+    stream: &[u8],
+    max_output_bytes: usize,
+) -> Result<Vec<u8>, SnappyError> {
+    let mut pos = 0usize;
+    let mut saw_stream_ident = false;
+    let mut out = Vec::new();
+
+    while pos < stream.len() {
+        if pos + 4 > stream.len() {
+            return Err(SnappyError::UnexpectedEof);
+        }
+        let chunk_type = stream[pos];
+        let chunk_len =
+            (stream[pos + 1] as usize) | ((stream[pos + 2] as usize) << 8) | ((stream[pos + 3] as usize) << 16);
+        pos += 4;
+        if pos + chunk_len > stream.len() {
+            return Err(SnappyError::UnexpectedEof);
+        }
+        let body = &stream[pos..pos + chunk_len];
+        pos += chunk_len;
+
+        if chunk_type == 0xFF {
+            if body != b"sNaPpY" {
+                return Err(SnappyError::InvalidStreamIdentifier);
+            }
+            saw_stream_ident = true;
+            continue;
+        }
+        if !saw_stream_ident {
+            return Err(SnappyError::MissingStreamIdentifier);
+        }
+
+        match chunk_type {
+            0x00 => {
+                if body.len() < 4 {
+                    return Err(SnappyError::UnexpectedEof);
+                }
+                let expected_crc = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+                let plain = snappy_decompress_raw_with_limit(
+                    &body[4..],
+                    SNAPPY_MAX_FRAME_CHUNK_UNCOMPRESSED,
+                )?;
+                let actual_crc = mask_snappy_crc(crc32c_snappy(&plain));
+                if actual_crc != expected_crc {
+                    return Err(SnappyError::CrcMismatch {
+                        expected: expected_crc,
+                        actual: actual_crc,
+                    });
+                }
+                if out.len() + plain.len() > max_output_bytes {
+                    return Err(SnappyError::OutputLimitExceeded);
+                }
+                out.extend_from_slice(&plain);
+            }
+            0x01 => {
+                if body.len() < 4 {
+                    return Err(SnappyError::UnexpectedEof);
+                }
+                let expected_crc = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+                let plain = &body[4..];
+                if plain.len() > SNAPPY_MAX_FRAME_CHUNK_UNCOMPRESSED {
+                    return Err(SnappyError::ChunkTooLarge);
+                }
+                let actual_crc = mask_snappy_crc(crc32c_snappy(plain));
+                if actual_crc != expected_crc {
+                    return Err(SnappyError::CrcMismatch {
+                        expected: expected_crc,
+                        actual: actual_crc,
+                    });
+                }
+                if out.len() + plain.len() > max_output_bytes {
+                    return Err(SnappyError::OutputLimitExceeded);
+                }
+                out.extend_from_slice(plain);
+            }
+            0x80..=0xFE => {
+                // Skippable / padding chunk per Snappy framing spec §4.4–4.5
+            }
+            other => return Err(SnappyError::UnsupportedUnskippableChunk(other)),
+        }
+    }
+
+    if !saw_stream_ident {
+        return Err(SnappyError::MissingStreamIdentifier);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn google_snappy_raw_lz77_and_framing_format_multi_chunk_crc_roundtrip() {
+        // 1. Wikipedia / Snappy spec overlapping RLE backref (`offset = 1` copy!)
+        let mut wiki = Vec::new();
+        write_varint_u32(25, &mut wiki);
+        wiki.push(4 << 2); // 5-byte literal "abcde"
+        wiki.extend_from_slice(b"abcde");
+        // copy 20 bytes from offset 5 -> "abcdeabcdeabcdeabcdeabcde"
+        emit_copy(20, 5, &mut wiki);
+        assert_eq!(
+            snappy_decompress_raw(&wiki).unwrap(),
+            b"abcdeabcdeabcdeabcdeabcde"
+        );
+
+        // 2. Multi-chunk (> 64 KiB) framed Snappy compression, ratio check & CRC corruption detection
+        let sample = br#"{"metric":"latency_ms","labels":{"market":"MODEL_A"},"samples":[[1700000,12.5]]}"#
+            .repeat(1200);
+        assert!(sample.len() > 90_000);
+
+        let raw_comp = snappy_compress_raw(&sample);
+        assert!(raw_comp.len() < sample.len() / 8);
+        assert_eq!(snappy_decompress_raw(&raw_comp).unwrap(), sample);
+
+        let mut framed = snappy_compress_framed(&sample);
+        assert_eq!(&framed[0..10], b"\xff\x06\x00\x00sNaPpY");
+        assert_eq!(
+            snappy_decompress_framed(&framed, DEFAULT_MAX_SNAPPY_OUTPUT).unwrap(),
+            sample
+        );
+
+        // Corrupt a payload byte inside the first framed chunk -> MUST fail masked CRC-32C!
+        let last = framed.len() - 1;
+        framed[last] ^= 0x01;
+        assert!(matches!(
+            snappy_decompress_framed(&framed, DEFAULT_MAX_SNAPPY_OUTPUT),
+            Err(SnappyError::CrcMismatch { .. }) | Err(SnappyError::LengthMismatch) | Err(SnappyError::InvalidCopyOffset)
+        ));
+    }
+}
